@@ -145,6 +145,7 @@ type session struct {
 type fsm struct {
 	mu    sync.RWMutex
 	items map[string]Item
+	keys  keyIndex
 
 	// Sessions are kept in least-recently-applied order, which is the same on
 	// every replica, so eviction is deterministic too.
@@ -198,10 +199,16 @@ func (f *fsm) execute(c command, index uint64) outcome {
 	}
 	switch c.op {
 	case opSet:
+		if !existed {
+			f.keys.insert(c.key)
+		}
 		f.items[c.key] = Item{Value: c.value, Version: index}
 		res.Version = index
 	case opDelete:
-		delete(f.items, c.key)
+		if existed {
+			f.keys.remove(c.key)
+			delete(f.items, c.key)
+		}
 		res.Version = 0
 	default:
 		return outcome{code: codeBadCommand}
@@ -267,8 +274,14 @@ func (f *fsm) Restore(data []byte) error {
 	if r.err != nil {
 		return r.err
 	}
+	// The index is derived state. Rebuild it before publishing the map
+	// so a scan cannot observe keys from two different snapshots.
+	var keys keyIndex
+	for k := range items {
+		keys.insert(k)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.items, f.sessions, f.lru = items, sessions, lru
+	f.items, f.keys, f.sessions, f.lru = items, keys, sessions, lru
 	return nil
 }

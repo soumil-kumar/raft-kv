@@ -260,7 +260,11 @@ type response struct {
 	Keys     int    `json:"keys"`
 	Snapshot uint64 `json:"snapshot_index"`
 	Install  uint64 `json:"snapshots_installed"`
-	Members  []struct {
+	Items    []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	} `json:"items"`
+	Members []struct {
 		ID      string `json:"id"`
 		Learner bool   `json:"learner"`
 	} `json:"members"`
@@ -407,6 +411,18 @@ func TestFailoverAndRestartAfterSnapshots(t *testing.T) {
 	}
 	c.put("after-restart", "x")
 	c.verify("k", 1500)
+	// Point lookups alone cannot catch a missing index after recovery.
+	for _, p := range c.procs {
+		code, out := do("GET", p.base()+"/store?prefix=k10&limit=3", "")
+		if code != 200 || len(out.Items) != 3 {
+			t.Fatalf("%s: scan after restart: %d %+v", p.id, code, out)
+		}
+		for i, suffix := range []string{"10", "100", "1000"} {
+			if item := out.Items[i]; item.Key != "k"+suffix || item.Value != "v"+suffix {
+				t.Fatalf("%s: scan after restart: %+v", p.id, out.Items)
+			}
+		}
+	}
 }
 
 // Regression: a rejoining follower got only the first 32 KiB of a snapshot.

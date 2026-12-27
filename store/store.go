@@ -4,7 +4,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/soumil-kumar/raft-kv/raft"
@@ -71,23 +70,30 @@ type KV struct {
 }
 
 // Scan returns up to limit keys with the given prefix, in key order.
+// The limit must be positive. The index and values share one read lock.
 func (s *Store) Scan(ctx context.Context, prefix string, limit int, stale bool) ([]KV, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("store: scan limit must be positive, got %d", limit)
+	}
 	if !stale {
 		if err := s.raft.LinearizableRead(ctx); err != nil {
 			return nil, err
 		}
 	}
 	s.fsm.mu.RLock()
+	defer s.fsm.mu.RUnlock()
+	keys := &s.fsm.keys
 	var out []KV
-	for k, it := range s.fsm.items {
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, KV{k, it})
+	for i, j := keys.lowerBound(prefix); i < len(keys.blocks); i, j = i+1, 0 {
+		for _, k := range keys.blocks[i][j:] {
+			if !strings.HasPrefix(k, prefix) {
+				return out, nil
+			}
+			out = append(out, KV{k, s.fsm.items[k]})
+			if len(out) == limit {
+				return out, nil
+			}
 		}
-	}
-	s.fsm.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
-	if len(out) > limit {
-		out = out[:limit]
 	}
 	return out, nil
 }
