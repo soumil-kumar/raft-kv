@@ -19,7 +19,15 @@ func (r *Raft) maybeSnapshot(last LogEntry) {
 	meta := SnapshotMeta{Index: last.Index, Term: last.Term, Config: r.configAtIndex(last.Index).clone()}
 	r.snapshotting = true
 	r.bytesSinceSnap = 0
+	// Only applyLoop can change the state machine. Keep it here until the
+	// copy is complete, but let protocol RPCs and the WAL writer progress.
+	r.mu.Unlock()
 	encode := r.sm.Snapshot()
+	r.mu.Lock()
+	if r.stopped || meta.Index <= r.snap.Index {
+		r.snapshotting = false // a newer install may have arrived during the copy
+		return
+	}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()

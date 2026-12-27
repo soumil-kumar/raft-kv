@@ -2,6 +2,7 @@ package raft
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -298,6 +299,80 @@ func TestHeartbeatCommitIsBoundedByTheLog(t *testing.T) {
 	}
 	if got := r.Status().CommitIndex; got != 2 {
 		t.Fatalf("commit %d", got)
+	}
+}
+
+type pausedCapture struct {
+	StateMachine
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (s *pausedCapture) Snapshot() func() ([]byte, error) {
+	close(s.started)
+	<-s.resume
+	return s.StateMachine.Snapshot()
+}
+
+// Snapshot capture can take as long as copying the entire map. It must only
+// pause applies. An incoming newer snapshot must supersede the copy in flight.
+func TestSnapshotCaptureAllowsHeartbeatAndInstall(t *testing.T) {
+	_, n := solo(t)
+	r := n.raft
+	s := &pausedCapture{n.sm, make(chan struct{}), make(chan struct{})}
+	r.mu.Lock()
+	r.sm = s
+	r.cfg.SnapshotThreshold = 1
+	conf := r.conf().clone()
+	r.mu.Unlock()
+
+	resume := sync.OnceFunc(func() { close(s.resume) })
+	defer resume()
+	appended := make(chan error, 1)
+	go func() {
+		_, err := r.HandleAppendEntries(&AppendEntriesArgs{LeaderID: "n2", Term: 1, Entries: entries(1, 1), LeaderCommit: 1})
+		appended <- err
+	}()
+	select {
+	case <-s.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("snapshot capture did not start")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		if _, err := r.HandleHeartbeat(&HeartbeatArgs{Term: 1, LeaderID: "n2", Commit: 1}); err != nil {
+			done <- err
+			return
+		}
+		rep, err := r.HandleInstallSnapshot(&InstallSnapshotArgs{
+			LeaderID: "n2", Term: 1, Meta: SnapshotMeta{Index: 2, Term: 1, Config: conf},
+			Data: []byte(`{"last":2,"cmds":["cmd-1-1","new"]}`), Done: true,
+		})
+		if err == nil && !rep.Installed {
+			err = fmt.Errorf("newer snapshot refused: %+v", rep)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Raft RPCs blocked while the state machine was copying its snapshot")
+	}
+	resume()
+	if err := <-appended; err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, "newer snapshot applied", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return !r.snapshotting && r.lastApplied == 2
+	})
+	if st := r.Status(); st.SnapshotIndex != 2 || fmt.Sprint(n.sm.commands()) != "[cmd-1-1 new]" {
+		t.Fatalf("superseded capture replaced newer state: %+v, commands %v", st, n.sm.commands())
 	}
 }
 
