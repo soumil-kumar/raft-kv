@@ -20,6 +20,7 @@ import (
 
 type network struct {
 	mu       sync.Mutex
+	rng      *rand.Rand // serialized by mu, independent of the fault schedule
 	nodes    map[string]*Raft
 	blocked  map[[2]string]bool
 	frozen   map[string]bool // accepts connections but never answers
@@ -28,7 +29,10 @@ type network struct {
 }
 
 func newNetwork() *network {
-	return &network{nodes: map[string]*Raft{}, blocked: map[[2]string]bool{}, frozen: map[string]bool{}}
+	return &network{
+		rng:   rand.New(rand.NewPCG(rand.Uint64(), 0)),
+		nodes: map[string]*Raft{}, blocked: map[[2]string]bool{}, frozen: map[string]bool{},
+	}
 }
 
 func (n *network) set(id string, r *Raft) {
@@ -72,9 +76,9 @@ func (n *network) route(from, to string) (r *Raft, frozen, lost bool, delay time
 		r = nil
 	}
 	if n.maxDelay > 0 {
-		delay = rand.N(n.maxDelay)
+		delay = time.Duration(n.rng.Int64N(int64(n.maxDelay)))
 	}
-	return r, n.frozen[to], rand.Float64() < n.dropProb, delay
+	return r, n.frozen[to], n.rng.Float64() < n.dropProb, delay
 }
 
 var errNet = errors.New("simulated network failure")
@@ -204,11 +208,12 @@ type node struct {
 }
 
 type cluster struct {
-	t     testing.TB
-	net   *network
-	nodes map[string]*node
-	boot  Configuration
-	tune  func(*Config)
+	t        testing.TB
+	net      *network
+	nodes    map[string]*node
+	boot     Configuration
+	tune     func(*Config)
+	crashRNG *rand.Rand
 
 	mu         sync.Mutex
 	violations []string
@@ -279,7 +284,8 @@ func ids(n int) []string {
 func newCluster(t testing.TB, n int, tune func(*Config)) *cluster {
 	c := &cluster{
 		t: t, net: newNetwork(), nodes: map[string]*node{}, tune: tune,
-		leaders: map[uint64]string{}, applied: map[uint64]LogEntry{},
+		crashRNG: rand.New(rand.NewPCG(rand.Uint64(), 1)),
+		leaders:  map[uint64]string{}, applied: map[uint64]LogEntry{},
 	}
 	for _, id := range ids(n) {
 		c.boot.Members = append(c.boot.Members, Member{ID: id, RaftAddr: id})
@@ -360,7 +366,9 @@ func (c *cluster) crash(id string) {
 	synced := n.store.syncedSize.Load()
 	path := n.store.walPath(n.store.gen)
 	if fi, err := os.Stat(path); err == nil && fi.Size() > synced {
-		os.Truncate(path, synced+rand.Int64N(fi.Size()-synced+1))
+		if err := os.Truncate(path, synced+c.crashRNG.Int64N(fi.Size()-synced+1)); err != nil {
+			c.t.Fatal(err)
+		}
 	}
 	n.raft = nil
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/anishathalye/porcupine"
+	"github.com/soumil-kumar/raft-kv/internal/testutil"
 )
 
 type opKind int
@@ -104,6 +105,7 @@ func seconds() time.Duration {
 // Clients retry writes with the same sequence number until they get a definite
 // answer, so an operation that executed twice is also a violation.
 func TestLinearizability(t *testing.T) {
+	seed := testutil.Seed(t)
 	c := newCluster(t, 3, "--snapshot-threshold", "400")
 	c.leader()
 	keys := []string{"x", "y", "z", "w", "v"}
@@ -123,7 +125,7 @@ func TestLinearizability(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rng := rand.New(rand.NewPCG(uint64(cl), uint64(time.Now().UnixNano())))
+			rng := rand.New(rand.NewPCG(seed, uint64(cl+1)))
 			id := fmt.Sprintf("client-%d", cl)
 			seq := 0
 			seen := map[string]response{} // last value and version read, per key
@@ -181,14 +183,15 @@ func TestLinearizability(t *testing.T) {
 	}
 
 	faults := map[string]int{}
+	rng := rand.New(rand.NewPCG(seed, 0))
 	for end := time.Now().Add(seconds()); time.Now().Before(end); {
-		time.Sleep(time.Duration(200+rand.IntN(600)) * time.Millisecond)
-		p := c.procs[rand.IntN(len(c.procs))]
-		switch rand.IntN(7) {
+		time.Sleep(time.Duration(200+rng.IntN(600)) * time.Millisecond)
+		p := c.procs[rng.IntN(len(c.procs))]
+		switch rng.IntN(7) {
 		case 0, 1:
 			faults["kill"]++
 			c.kill(p)
-			time.Sleep(time.Duration(rand.IntN(800)) * time.Millisecond)
+			time.Sleep(time.Duration(rng.IntN(800)) * time.Millisecond)
 			c.start(p)
 		case 2:
 			faults["kill all"]++

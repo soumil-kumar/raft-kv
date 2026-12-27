@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/soumil-kumar/raft-kv/internal/testutil"
 )
 
 func TestElectionAndReplication(t *testing.T) {
@@ -677,22 +679,30 @@ func TestBackpressure(t *testing.T) {
 // write vanished or was applied out of agreement. Safety invariants are checked
 // on every apply and election throughout.
 func TestChaos(t *testing.T) {
+	seed := testutil.Seed(t)
 	seeds := 3
 	if testing.Short() {
 		seeds = 1
 	}
 	for s := range seeds {
 		for _, size := range []int{3, 5} {
-			t.Run(fmt.Sprintf("%d nodes/%d", size, s), func(t *testing.T) { chaos(t, size, 6*time.Second) })
+			t.Run(fmt.Sprintf("%d nodes/%d", size, s), func(t *testing.T) {
+				chaos(t, size, 6*time.Second, seed, uint64(10*s+size))
+			})
 		}
 	}
 }
 
-func chaos(t *testing.T, size int, d time.Duration) {
+func chaos(t *testing.T, size int, d time.Duration, seed, stream uint64) {
 	c := newCluster(t, size, func(cfg *Config) {
 		cfg.SnapshotThreshold, cfg.TrailingLogs, cfg.SnapshotChunk = 60, 20, 1024
 	})
+	// Use independent streams so RPC timing and torn writes cannot change
+	// which faults we choose on the next iteration.
+	rng := rand.New(rand.NewPCG(seed, stream*3))
+	c.crashRNG = rand.New(rand.NewPCG(seed, stream*3+1))
 	c.net.mu.Lock()
+	c.net.rng = rand.New(rand.NewPCG(seed, stream*3+2))
 	c.net.dropProb, c.net.maxDelay = 0.03, 4*time.Millisecond
 	c.net.mu.Unlock()
 
@@ -729,19 +739,20 @@ func chaos(t *testing.T, size int, d time.Duration) {
 
 	all := ids(size)
 	for end := time.Now().Add(d); time.Now().Before(end); {
-		time.Sleep(time.Duration(100+rand.IntN(250)) * time.Millisecond)
+		time.Sleep(time.Duration(100+rng.IntN(250)) * time.Millisecond)
 		nodesMu.Lock()
-		switch rand.IntN(4) {
+		switch rng.IntN(4) {
 		case 0:
-			rand.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
-			k := 1 + rand.IntN(size-1)
+			rng.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+			k := 1 + rng.IntN(size-1)
 			c.net.partition(all[:k], all[k:])
 		case 1:
 			c.net.heal()
 		case 2: // crash anything from one node to the whole cluster
-			for _, n := range c.live() {
-				if rand.IntN(2) == 0 {
-					n.stall.Store(rand.IntN(2) == 0) // maybe mid-fsync
+			for _, id := range all {
+				n := c.nodes[id]
+				if n.raft != nil && rng.IntN(2) == 0 {
+					n.stall.Store(rng.IntN(2) == 0) // maybe mid-fsync
 					c.crash(n.id)
 					n.stall.Store(false)
 				}
