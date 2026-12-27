@@ -1,8 +1,8 @@
 // Command raft-bench is a closed-loop load generator for raft-kv.
 //
 // Each worker holds one keep-alive connection and sends its next request when
-// the previous one finishes, so mean latency is about workers/throughput. Only
-// successful requests count towards throughput.
+// the previous one finishes. Only HTTP 200 responses count towards throughput
+// and latency. GET misses (404) and errors are counted separately.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +26,7 @@ type result struct {
 	Round    int            `json:"round"`
 	Op       string         `json:"op"`
 	OK       int            `json:"ok"`
+	Misses   int            `json:"misses"`
 	Errors   int            `json:"errors"`
 	PerSec   float64        `json:"per_sec"`
 	MeanMs   float64        `json:"mean_ms"`
@@ -36,9 +38,9 @@ type result struct {
 }
 
 type sample struct {
-	read bool
-	d    time.Duration
-	err  string
+	read   bool
+	d      time.Duration
+	status int // zero on transport failure
 }
 
 func main() {
@@ -56,11 +58,23 @@ func main() {
 	fsyncDir := flag.String("fsync", "", "instead of load, measure sequential write+fsync in this directory")
 	flag.Parse()
 
+	if *dur <= 0 || *size < 0 {
+		invalidArgs("-d must be positive and -size must be non-negative")
+	}
 	if *fsyncDir != "" {
 		fsyncBaseline(*fsyncDir, *size, *dur)
 		return
 	}
-	nodes := strings.Split(*urls, ",")
+	if *workers <= 0 || *keys <= 0 || *rounds <= 0 || *warmup < 0 {
+		invalidArgs("-c, -keys and -rounds must be positive and -warmup must be non-negative")
+	}
+	if !(*reads >= 0 && *reads <= 1) {
+		invalidArgs("-reads must be between 0 and 1")
+	}
+	nodes, err := parseNodes(*urls)
+	if err != nil {
+		invalidArgs(err.Error())
+	}
 	if *leader {
 		nodes = []string{findLeader(nodes)}
 	}
@@ -101,11 +115,8 @@ func main() {
 						resp.Body.Close()
 					}
 					s.d = time.Since(t0)
-					switch {
-					case err != nil:
-						s.err = "transport"
-					case resp.StatusCode != 200 && !(read && resp.StatusCode == 404):
-						s.err = fmt.Sprint(resp.StatusCode)
+					if err == nil {
+						s.status = resp.StatusCode
 					}
 					per[w] = append(per[w], s)
 				}
@@ -124,26 +135,44 @@ func main() {
 		run(*warmup)
 	}
 	if !*asJSON {
-		fmt.Printf("%-5s %-5s %9s %7s %10s %9s %9s %9s %9s %9s\n", "round", "op", "ok", "errors", "ok/s", "mean ms", "p50 ms", "p95 ms", "p99 ms", "max ms")
+		fmt.Printf("%-5s %-5s %9s %9s %7s %10s %9s %9s %9s %9s %9s\n", "round", "op", "ok", "misses", "errors", "ok/s", "mean ms", "p50 ms", "p95 ms", "p99 ms", "max ms")
 	}
 	for round := 1; round <= *rounds; round++ {
 		all, elapsed := run(*dur)
 		for _, op := range []string{"write", "read"} {
 			r := summarize(round, op, all, elapsed)
-			if r.OK+r.Errors == 0 {
+			if r.OK+r.Misses+r.Errors == 0 {
 				continue
 			}
 			if *asJSON {
 				json.NewEncoder(os.Stdout).Encode(r)
 				continue
 			}
-			fmt.Printf("%-5d %-5s %9d %7d %10.0f %9.2f %9.2f %9.2f %9.2f %9.2f", round, op, r.OK, r.Errors, r.PerSec, r.MeanMs, r.P50Ms, r.P95Ms, r.P99Ms, r.MaxMs)
+			fmt.Printf("%-5d %-5s %9d %9d %7d %10.0f %9.2f %9.2f %9.2f %9.2f %9.2f", round, op, r.OK, r.Misses, r.Errors, r.PerSec, r.MeanMs, r.P50Ms, r.P95Ms, r.P99Ms, r.MaxMs)
 			if len(r.ErrKinds) > 0 {
 				fmt.Printf("  %v", r.ErrKinds)
 			}
 			fmt.Println()
 		}
 	}
+}
+
+func invalidArgs(msg string) {
+	fmt.Fprintln(os.Stderr, "raft-bench:", msg)
+	os.Exit(2)
+}
+
+func parseNodes(list string) ([]string, error) {
+	nodes := strings.Split(list, ",")
+	for i, n := range nodes {
+		n = strings.TrimRight(strings.TrimSpace(n), "/")
+		u, err := url.Parse(n)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.ContainsAny(n, "?#") {
+			return nil, fmt.Errorf("-urls: expected an HTTP(S) base URL at position %d", i+1)
+		}
+		nodes[i] = n
+	}
+	return nodes, nil
 }
 
 func summarize(round int, op string, all []sample, elapsed time.Duration) result {
@@ -154,9 +183,17 @@ func summarize(round int, op string, all []sample, elapsed time.Duration) result
 		if s.read != (op == "read") {
 			continue
 		}
-		if s.err != "" {
+		if s.read && s.status == http.StatusNotFound {
+			r.Misses++
+			continue
+		}
+		if s.status != http.StatusOK {
 			r.Errors++
-			r.ErrKinds[s.err]++
+			kind := "transport"
+			if s.status != 0 {
+				kind = fmt.Sprint(s.status)
+			}
+			r.ErrKinds[kind]++
 			continue
 		}
 		lat = append(lat, s.d)
@@ -176,18 +213,23 @@ func summarize(round int, op string, all []sample, elapsed time.Duration) result
 }
 
 func findLeader(nodes []string) string {
-	for range 50 {
+	client := &http.Client{Timeout: time.Second}
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
 		for _, n := range nodes {
-			resp, err := http.Get(n + "/status")
+			if time.Now().After(until) {
+				break
+			}
+			resp, err := client.Get(n + "/status")
 			if err != nil {
 				continue
 			}
 			var st struct {
 				IsLeader bool `json:"is_leader"`
 			}
-			json.NewDecoder(resp.Body).Decode(&st)
+			err = json.NewDecoder(resp.Body).Decode(&st)
 			resp.Body.Close()
-			if st.IsLeader {
+			if err == nil && resp.StatusCode == http.StatusOK && st.IsLeader {
 				return n
 			}
 		}

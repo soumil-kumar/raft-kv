@@ -21,10 +21,10 @@ jobs:
         if: runner.os == 'Linux'
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test . ./raft ./store ./httpd -count=1 -timeout 10m
+      - run: go test . ./raft ./store ./httpd ./cmd/raft-bench -count=1 -timeout 10m
       - name: race detector
         if: runner.os == 'Linux'
-        run: go test -race . ./raft ./store ./httpd -count=1 -timeout 15m
+        run: go test -race . ./raft ./store ./httpd ./cmd/raft-bench -count=1 -timeout 15m
       - name: end-to-end and linearizability
         run: go test ./e2e -v -count=1 -timeout 10m
         env: { E2E_SECONDS: "30" }
