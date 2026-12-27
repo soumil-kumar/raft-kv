@@ -23,6 +23,17 @@ func (r *Raft) AddLearner(ctx context.Context, m Member) error {
 
 // Promote turns a caught-up learner into a voter.
 func (r *Raft) Promote(ctx context.Context, id string) error {
+	// A previous match can outlive a partition. Confirm contact now, without
+	// holding the Raft mutex, then recheck this same peer under the lock.
+	r.mu.Lock()
+	p, term := r.peers[id], r.term
+	probe := p != nil && p.member.Learner && p.match >= r.termStart
+	r.mu.Unlock()
+	if probe {
+		if _, err := r.sendHeartbeat(ctx, p, term); err != nil {
+			return fmt.Errorf("raft: learner %q did not respond to a heartbeat", id)
+		}
+	}
 	return r.changeConfig(ctx, func(c Configuration) (Configuration, error) {
 		for i := range c.Members {
 			if c.Members[i].ID != id {
@@ -31,8 +42,9 @@ func (r *Raft) Promote(ctx context.Context, id string) error {
 			if !c.Members[i].Learner {
 				return c, fmt.Errorf("raft: member %q is already a voter", id)
 			}
-			p := r.peers[id]
-			if p == nil || p.match+promoteLag < r.log.lastIndex() {
+			// Even on a short log, require durable replication through the
+			// current term's no-op and the latest membership change.
+			if !probe || r.peers[id] != p || p.match < r.confIndex() || r.log.lastIndex()-p.match > promoteLag {
 				return c, fmt.Errorf("raft: member %q has not caught up yet", id)
 			}
 			c.Members[i].Learner = false
