@@ -261,6 +261,31 @@ func TestCommitNeedsOnlyAMajorityOfDisks(t *testing.T) {
 	c.converge()
 }
 
+// The two followers can form a durable majority even if the leader's
+// disk stops responding. Losing the leader must preserve the acknowledged write.
+func TestDurableFollowersCanCommitWithoutLeaderDisk(t *testing.T) {
+	c := newCluster(t, 3, nil)
+	l := c.leader()
+	l.stall.Store(true)
+	if err := propose(l, "on-followers", 3*time.Second); err != nil {
+		t.Fatalf("two healthy followers could not commit: %v", err)
+	}
+	st := l.raft.Status()
+	if st.DurableIndex >= st.CommitIndex {
+		t.Fatalf("leader was already durable: %+v", st)
+	}
+	for _, id := range c.others(l.id) {
+		if st.Match[id] < st.CommitIndex {
+			t.Fatalf("committed without a durable majority: %+v", st)
+		}
+	}
+	c.crash(l.id)
+	c.write("after-failover")
+	if got := c.converge(); fmt.Sprint(got) != "[on-followers after-failover]" {
+		t.Fatalf("acknowledged write did not survive: %v", got)
+	}
+}
+
 func TestDiskFailureStopsOnlyThatNode(t *testing.T) {
 	c := newCluster(t, 3, nil)
 	c.write("a")
