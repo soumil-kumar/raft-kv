@@ -1,10 +1,33 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/soumil-kumar/raft-kv/raft"
 )
+
+func TestStartupFailureReleasesDataDirectory(t *testing.T) {
+	dir := t.TempDir()
+	// A snapshot without a WAL will make recovery fail after taking the lock.
+	if err := os.WriteFile(filepath.Join(dir, "orphan.snap"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := options{nodeID: "n1", join: true, dataDir: dir, logLevel: "info",
+		raftAddr: "127.0.0.1:0", httpAddr: "127.0.0.1:0", election: time.Second, heartbeat: 10 * time.Millisecond}
+	if err := run(o); !errors.Is(err, raft.ErrCorrupt) {
+		t.Fatalf("expected corrupt storage, got %v", err)
+	}
+	storage, err := raft.OpenFileStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage.Close()
+}
 
 func TestParsePeers(t *testing.T) {
 	c, err := parsePeers("a=h1:1, b=h2:2", "b=h2:8,a=h1:8")

@@ -123,7 +123,7 @@ func run(o options) error {
 		o.dataDir = filepath.Join("data", o.nodeID)
 	}
 
-	// Binding first also stops a second process from opening the same data.
+	// Check both listener addresses before opening and locking the data directory.
 	raftLn, err := net.Listen("tcp", o.raftAddr)
 	if err != nil {
 		return err
@@ -150,6 +150,7 @@ func run(o options) error {
 		OnFatal:           func(err error) { fatal <- err },
 	}, storage, transport)
 	if err != nil {
+		storage.Close()
 		return err
 	}
 	defer st.Close()

@@ -40,6 +40,26 @@ func walFiles(dir string) []string {
 	return m
 }
 
+func TestStorageExclusiveOpen(t *testing.T) {
+	dir := t.TempDir()
+	first, err := OpenFileStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if second, err := OpenFileStorage(dir); err == nil {
+		second.Close()
+		t.Fatal("two owners of one storage directory before Load")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	openStore(t, dir)
+	if err := first.WriteSnapshot(SnapshotMeta{Index: 1, Term: 1}, []byte("late")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("snapshot from previous owner: %v", err)
+	}
+}
+
 func TestStorageRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	s, st := openStore(t, dir)

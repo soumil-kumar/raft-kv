@@ -66,7 +66,8 @@ type Storage interface {
 // renames it into place, so there is always one intact WAL on disk.
 type FileStorage struct {
 	dir    string
-	noSync bool // tests only
+	lock   *os.File // held across WAL rotations, released by Close or process exit
+	noSync bool     // tests only
 
 	file *os.File
 	gen  uint64
@@ -101,12 +102,17 @@ const (
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-// OpenFileStorage opens (creating if needed) a node's data directory.
+// OpenFileStorage takes exclusive ownership of a node's data directory until
+// Close. Keep the lock file in place so all openers lock the same file.
 func OpenFileStorage(dir string) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &FileStorage{dir: dir}, nil
+	lock, err := lockFile(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return nil, fmt.Errorf("raft: lock data directory %q: %w", dir, err)
+	}
+	return &FileStorage{dir: dir, lock: lock}, nil
 }
 
 func (s *FileStorage) walPath(gen uint64) string {
@@ -119,6 +125,9 @@ func (s *FileStorage) snapPath(m SnapshotMeta) string {
 
 // Load recovers state, repairs a torn tail, and leaves the WAL open for appends.
 func (s *FileStorage) Load() (*State, error) {
+	if s.lock == nil {
+		return nil, os.ErrClosed
+	}
 	names, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, err
@@ -358,6 +367,9 @@ func appendFrame(dst, payload []byte) []byte {
 
 // Save appends all ops as one frame and fsyncs once (group commit).
 func (s *FileStorage) Save(ops []SaveOp) error {
+	if s.lock == nil {
+		return os.ErrClosed
+	}
 	b := append(s.buf[:0], make([]byte, frameHeader)...)
 	n := 0
 	for _, op := range ops {
@@ -415,6 +427,9 @@ func (s *FileStorage) sync(f *os.File) error {
 // Compact rebases the log on meta. Entries after meta.Index survive only if the
 // log agrees with the snapshot at that point (Raft Fig. 13, steps 6-7).
 func (s *FileStorage) Compact(meta SnapshotMeta) error {
+	if s.lock == nil {
+		return os.ErrClosed
+	}
 	var tail []LogEntry
 	if meta.Index == s.meta.Index && meta.Term == s.meta.Term {
 		tail = s.entries
@@ -527,12 +542,17 @@ func (s *FileStorage) WriteSnapshot(meta SnapshotMeta, data []byte) error {
 	out = binary.LittleEndian.AppendUint32(out, crc)
 	out = append(append(out, body...), data...)
 
+	// An incoming snapshot RPC can outlive shutdown. Never publish into a
+	// directory whose lock has since been released to a new owner.
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if s.lock == nil {
+		return os.ErrClosed
+	}
 	f, err := os.CreateTemp(s.dir, "snap-*.tmp")
 	if err != nil {
 		return err
 	}
-	s.snapMu.Lock()
-	defer s.snapMu.Unlock()
 	return s.publish(f, out, s.snapPath(meta))
 }
 
@@ -540,6 +560,9 @@ func (s *FileStorage) WriteSnapshot(meta SnapshotMeta, data []byte) error {
 func (s *FileStorage) ReadSnapshot(meta SnapshotMeta) ([]byte, error) {
 	s.snapMu.RLock()
 	defer s.snapMu.RUnlock()
+	if s.lock == nil {
+		return nil, os.ErrClosed
+	}
 	path := s.snapPath(meta)
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -558,13 +581,19 @@ func (s *FileStorage) ReadSnapshot(meta SnapshotMeta) ([]byte, error) {
 	return d.b[hl:], nil
 }
 
-// Close releases the WAL. It deliberately does not flush: anything not yet
-// synced was never acknowledged.
+// Close releases the WAL and then the directory lock, even if WAL close fails.
 func (s *FileStorage) Close() error {
-	if s.file == nil {
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if s.lock == nil {
 		return nil
 	}
-	err := s.file.Close()
-	s.file = nil
+	var err error
+	if s.file != nil {
+		err = s.file.Close()
+		s.file = nil
+	}
+	err = errors.Join(err, s.lock.Close())
+	s.lock = nil
 	return err
 }
