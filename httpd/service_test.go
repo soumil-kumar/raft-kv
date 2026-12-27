@@ -171,6 +171,8 @@ func TestRequestValidation(t *testing.T) {
 		{"missing value", "PUT", "/store/k", `{}`, nil, 400},
 		{"wrong type", "PUT", "/store/k", `{"value":5}`, nil, 400},
 		{"trailing data", "PUT", "/store/k", `{"value":"x"} {}`, nil, 400},
+		{"extra closing brace", "PUT", "/store/k", `{"value":"x"}}`, nil, 400},
+		{"extra closing bracket", "PUT", "/store/k", `{"value":"x"} ]`, nil, 400},
 		{"too large", "PUT", "/store/k", `{"value":"` + strings.Repeat("x", 200) + `"}`, nil, 413},
 		{"bad method", "POST", "/store/k", `{"value":"x"}`, nil, 405},
 		{"seq without client", "PUT", "/store/k", `{"value":"x"}`, map[string]string{"X-Sequence-Num": "1"}, 400},
@@ -192,6 +194,9 @@ func TestRequestValidation(t *testing.T) {
 	}
 	if code, _ := call(t, "GET", base+"/store/k", "", nil); code != 404 {
 		t.Fatal("a rejected request changed state")
+	}
+	if code, _ := call(t, "PUT", base+"/store/k", `{"value":"x"}`+" \r\n\t", nil); code != 200 {
+		t.Fatalf("valid JSON with trailing whitespace returned %d", code)
 	}
 }
 

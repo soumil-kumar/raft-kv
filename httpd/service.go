@@ -189,7 +189,9 @@ func strictJSON(b []byte, v any) error {
 	if err := d.Decode(v); err != nil {
 		return err
 	}
-	if d.More() {
+	// More only checks for another array element or object member. Here the
+	// only valid input after one complete document is whitespace and EOF.
+	if err := d.Decode(&struct{}{}); err != io.EOF {
 		return errors.New("trailing data")
 	}
 	return nil
